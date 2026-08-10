@@ -283,6 +283,49 @@
                         user-select: none;
                         -webkit-user-drag: none;
                     }
+                    /* 🌸 V3.7.12 新增：自訂縮放控制列樣式 🌸 */
+                    .zoom-controls {
+                        position: absolute;
+                        bottom: 60px;
+                        left: 50%;
+                        transform: translateX(-50%);
+                        background: rgba(28, 25, 23, 0.85);
+                        border: 1px solid rgba(255, 255, 255, 0.15);
+                        padding: 6px 14px;
+                        border-radius: 30px;
+                        display: flex;
+                        align-items: center;
+                        gap: 12px;
+                        backdrop-filter: blur(10px);
+                        -webkit-backdrop-filter: blur(10px);
+                        z-index: 100010;
+                    }
+                    .zoom-btn {
+                        background: transparent;
+                        border: none;
+                        color: #ffffff;
+                        font-size: 14px;
+                        cursor: pointer;
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 50%;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        transition: background 0.2s;
+                        outline: none;
+                    }
+                    .zoom-btn:active {
+                        background: rgba(255, 255, 255, 0.15);
+                    }
+                    .zoom-text {
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-family: monospace;
+                        min-width: 40px;
+                        text-align: center;
+                        font-weight: 600;
+                    }
                 `;
                 document.head.appendChild(style);
                 
@@ -308,7 +351,14 @@
                     </div>
                     <div class="zoomed-overlay" id="zoomed-view">
                         <img src="" class="zoomed-img" id="zoomed-img-el">
-                        <div style="position:absolute; bottom:40px; width:100%; text-align:center; color:rgba(255,255,255,0.5); font-size:12px; pointer-events:none;">雙擊條碼可放大/重設，點擊半透明背景關閉</div>
+                        <!-- 🌸 V3.7.12 新增：自訂縮放控制列 🌸 -->
+                        <div class="zoom-controls" id="zoom-controls">
+                            <button class="zoom-btn" id="zoom-out-btn">➖</button>
+                            <span class="zoom-text" id="zoom-text">100%</span>
+                            <button class="zoom-btn" id="zoom-in-btn">➕</button>
+                            <button class="zoom-btn" id="zoom-reset-btn">🔄</button>
+                        </div>
+                        <div style="position:absolute; bottom:20px; width:100%; text-align:center; color:rgba(255,255,255,0.4); font-size:11px; pointer-events:none;">雙指可捏合縮放 / 雙擊條碼重設</div>
                     </div>
                 `);
                 
@@ -318,36 +368,76 @@
                     const zoomedView = document.getElementById('zoomed-view');
                     const zoomedImgEl = document.getElementById('zoomed-img-el');
                     
+                    const zoomInBtn = document.getElementById('zoom-in-btn');
+                    const zoomOutBtn = document.getElementById('zoom-out-btn');
+                    const zoomResetBtn = document.getElementById('zoom-reset-btn');
+                    const zoomText = document.getElementById('zoom-text');
+                    const zoomControls = document.getElementById('zoom-controls');
+                    
                     let currentScale = 1;
                     let lastTapTime = 0;
                     let isDragging = false;
                     let startX = 0, startY = 0;
                     let translateX = 0, translateY = 0;
                     let imageStartX = 0, imageStartY = 0;
+                    let initialDistance = 0;
+                    let startScale = 1;
+
+                    // 阻止控制列點擊事件冒泡至背景關閉
+                    zoomControls.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                    });
 
                     function updateImageTransform() {
                         zoomedImgEl.style.transform = `translate(${translateX}px, ${translateY}px) scale(${currentScale})`;
                         zoomedImgEl.style.transition = isDragging ? 'none' : 'transform 0.15s ease-out';
+                        zoomText.innerText = `${Math.round(currentScale * 100)}%`;
                     }
+
+                    // 放大按鈕
+                    zoomInBtn.addEventListener('click', () => {
+                        currentScale = Math.min(4.0, currentScale + 0.25);
+                        updateImageTransform();
+                    });
+
+                    // 縮小按鈕
+                    zoomOutBtn.addEventListener('click', () => {
+                        currentScale = Math.max(0.5, currentScale - 0.25);
+                        updateImageTransform();
+                    });
+
+                    // 重設按鈕
+                    zoomResetBtn.addEventListener('click', () => {
+                        currentScale = 1;
+                        translateX = 0;
+                        translateY = 0;
+                        updateImageTransform();
+                    });
 
                     zoomedImgEl.addEventListener('click', (e) => {
                         e.stopPropagation();
                         const now = Date.now();
                         if (now - lastTapTime < 300) {
-                            if (currentScale > 1) {
-                                currentScale = 1;
-                                translateX = 0;
-                                translateY = 0;
-                            } else {
-                                currentScale = 2.5;
-                            }
+                            // 雙擊快速重設原位與比例
+                            currentScale = 1;
+                            translateX = 0;
+                            translateY = 0;
                             updateImageTransform();
                         }
                         lastTapTime = now;
                     });
 
                     zoomedImgEl.addEventListener('touchstart', (e) => {
-                        if (currentScale > 1 && e.touches.length === 1) {
+                        if (e.touches.length === 2) {
+                            // 雙指手勢開始，停止拖動
+                            isDragging = false;
+                            initialDistance = Math.hypot(
+                                e.touches[0].clientX - e.touches[1].clientX,
+                                e.touches[0].clientY - e.touches[1].clientY
+                            );
+                            startScale = currentScale;
+                        } else if (currentScale > 1 && e.touches.length === 1) {
+                            // 單指拖動開始
                             isDragging = true;
                             startX = e.touches[0].clientX;
                             startY = e.touches[0].clientY;
@@ -357,7 +447,20 @@
                     });
 
                     zoomedImgEl.addEventListener('touchmove', (e) => {
-                        if (isDragging && e.touches.length === 1) {
+                        if (e.touches.length === 2) {
+                            // 雙指捏合縮放中
+                            e.preventDefault();
+                            const currentDistance = Math.hypot(
+                                e.touches[0].clientX - e.touches[1].clientX,
+                                e.touches[0].clientY - e.touches[1].clientY
+                            );
+                            if (initialDistance > 0) {
+                                const factor = currentDistance / initialDistance;
+                                currentScale = Math.min(4.0, Math.max(0.5, startScale * factor));
+                                updateImageTransform();
+                            }
+                        } else if (isDragging && e.touches.length === 1) {
+                            // 單指拖動中
                             e.preventDefault();
                             const deltaX = e.touches[0].clientX - startX;
                             const deltaY = e.touches[0].clientY - startY;
@@ -367,8 +470,13 @@
                         }
                     });
 
-                    zoomedImgEl.addEventListener('touchend', () => {
-                        isDragging = false;
+                    zoomedImgEl.addEventListener('touchend', (e) => {
+                        if (e.touches.length < 2) {
+                            initialDistance = 0;
+                        }
+                        if (e.touches.length === 0) {
+                            isDragging = false;
+                        }
                     });
 
                     zoomedView.addEventListener('click', () => {
@@ -2163,7 +2271,7 @@
 
                                     <div className="w-full h-px bg-stone-100"/>
                                     <div className="text-center">
-                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.7.5 · Gemini AI + Drive Sync</p>
+                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.7.12 · Gemini AI + Drive Sync</p>
                                     </div>
                                 </div>
                                 <input type="file" ref={importFileRef} onChange={handleImport} accept=".json" className="hidden"/>
