@@ -32,6 +32,8 @@
         ::-webkit-scrollbar { width: 6px; }
         ::-webkit-scrollbar-track { background: transparent; }
         ::-webkit-scrollbar-thumb { background-color: #d6d3d1; border-radius: 20px; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
         body {
             background-color: #f5f5f1;
             font-family: system-ui, -apple-system, sans-serif;
@@ -712,10 +714,13 @@
         //  - 主要使用 gemini-1.5-flash（免費額度穩定）
         //  - 若失敗自動切換 gemini-2.0-flash 重試
         // ═══════════════════════════════════════════════════════════════════════
-        const callGeminiModel = async (modelName, imageBase64, apiKey) => {
+        const callGeminiModel = async (modelName, imageBase64, apiKey, storeNames = []) => {
             const base64Data = imageBase64.includes(',')
                 ? imageBase64.split(',')[1]
                 : imageBase64;
+            const storeHint = Array.isArray(storeNames) && storeNames.length > 0
+                ? `\n注意：若票券屬於以下常見品牌，storeName 請統一輸出對應的標準名稱（不要用英文別名或全名）：${storeNames.join('、')}。若為四大超商多選一或即享券等未指定單一店家的通用券，storeName 請填「四大超商通用」或「多通路通用」。`
+                : '';
 
             const res = await fetch(
                 `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
@@ -729,7 +734,7 @@
                                 { inline_data: { mime_type: 'image/jpeg', data: base64Data } },
                                 // 要求回傳 JSON
                                 { text: `你是一個電子票券辨識助理。請從這張截圖中提取票券資訊，只回傳 JSON，不要任何其他文字：
-{"storeName":"使用店家或品牌名稱（例如：星巴克、全家）","itemName":"兌換品項或優惠內容（例如：大杯拿鐵、100元折扣）","expiryDate":"到期日 YYYY-MM-DD 格式，找不到則填 null","price":面額數字不含符號找不到填null,"source":"來源平台（PChome、momo、蝦皮、Line等），找不到填 null"}` }
+{"storeName":"使用店家或品牌名稱（例如：星巴克、全家）","itemName":"兌換品項或優惠內容（例如：大杯拿鐵、100元折扣）","expiryDate":"到期日 YYYY-MM-DD 格式，找不到則填 null","price":面額數字不含符號找不到填null,"source":"來源平台（PChome、momo、蝦皮、Line等），找不到填 null"}${storeHint}` }
                             ]
                         }]
                     })
@@ -763,13 +768,13 @@
         };
 
         // 主 OCR 入口：優先 gemini-2.5-flash，若遇塞車或配額問題，自動切換至備用模型
-        const extractTicketDataWithGemini = async (imageBase64, apiKey) => {
+        const extractTicketDataWithGemini = async (imageBase64, apiKey, storeNames = []) => {
             const models = ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-2.5-pro'];
             let lastError = null;
 
             for (const model of models) {
                 try {
-                    return await callGeminiModel(model, imageBase64, apiKey);
+                    return await callGeminiModel(model, imageBase64, apiKey, storeNames);
                 } catch (err) {
                     lastError = err;
                     // 如果是 API Key 錯誤，就不用換模型重試了，直接拋出
@@ -844,6 +849,121 @@
         };
 
         // ═══════════════════════════════════════════════════════════════════════
+        //  常用店家規則與別名正規化引擎（V3.8.0）
+        // ═══════════════════════════════════════════════════════════════════════
+        const MULTI_STORE_FILTER = '__MULTI__';
+        const OTHER_STORE_FILTER = '__OTHER__';
+
+        const DEFAULT_STORE_RULES = [
+            { name: '7-11',   aliases: ['7-11', '7-eleven', '7eleven', '7 11', '711', 'seven-eleven', '統一超商', '小七'] },
+            { name: 'CoCo',   aliases: ['coco', 'coco都可', '都可', 'coco 都可'] },
+            { name: '萊爾富', aliases: ['萊爾富', 'hi-life', 'hilife', 'hi life'] },
+            { name: '全家',   aliases: ['全家', 'familymart', 'family mart', '全家便利商店'] },
+            { name: '星巴克', aliases: ['星巴克', 'starbucks'] },
+            { name: '家樂福', aliases: ['家樂福', 'carrefour', '家樂福超市'] },
+            { name: '麥當勞', aliases: ['麥當勞', 'mcdonald', "mcdonald's", 'mcd', 'm記'] },
+            { name: 'OK',     aliases: ['ok', 'ok超商', 'ok便利商店', 'okmart', 'ok mart', '來來超商'] },
+        ];
+
+        const MULTI_STORE_KEYWORDS = ['四大超商', '超商通用', '多通路', '即享券', '多選一', '多品牌', '通用券', '任選超商', '通用'];
+        const FOUR_CVS_KEYWORDS = ['四大超商', '超商通用', '任選超商'];
+        const FOUR_CVS_NAMES = ['7-11', '全家', '萊爾富', 'OK'];
+
+        const normalizeForMatch = str => String(str || '')
+            .toLowerCase()
+            .replace(/[‐‑‒–—―－]/g, '-')
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        const escapeRegExp = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+        // 支援詞邊界防護（不使用 lookbehind，確保舊版 iOS Safari 也 100% 相容）
+        // 避免 "ok" 誤中 "book"、"cookies" 或 "711" 誤中長數字序號
+        const matchStoreAlias = (text, alias) => {
+            const normText = normalizeForMatch(text);
+            const normAlias = normalizeForMatch(alias);
+            if (!normText || !normAlias) return false;
+            if (/^[a-z]{1,3}$/.test(normAlias)) {
+                const re = new RegExp(`(^|[^a-z])${escapeRegExp(normAlias)}($|[^a-z])`, 'i');
+                return re.test(normText);
+            }
+            if (/^[0-9]{1,3}$/.test(normAlias)) {
+                const re = new RegExp(`(^|[^0-9])${escapeRegExp(normAlias)}($|[^0-9])`);
+                return re.test(normText);
+            }
+            return normText.includes(normAlias);
+        };
+
+        const ruleMatchesText = (text, rule) => {
+            if (!text || !rule) return false;
+            const candidates = [rule.name, ...(Array.isArray(rule.aliases) ? rule.aliases : [])];
+            return candidates.some(alias => matchStoreAlias(text, alias));
+        };
+
+        // 判斷票券所屬的篩選標籤（多通路通用券會同時包含 __MULTI__ 與各對應超商名稱）
+        const classifyTicketStores = (ticket, storeRules) => {
+            const rules = Array.isArray(storeRules) && storeRules.length > 0 ? storeRules : DEFAULT_STORE_RULES;
+            const storeText = String(ticket?.storeName || '').trim();
+            const combinedText = `${storeText} ${ticket?.itemName || ''} ${ticket?.notes || ''}`;
+            const normStore = normalizeForMatch(storeText);
+            const normCombined = normalizeForMatch(combinedText);
+
+            const directMatches = rules.filter(r => ruleMatchesText(storeText, r)).map(r => r.name);
+            const hasMultiInStore = MULTI_STORE_KEYWORDS.some(kw => normStore.includes(kw));
+            const hasMultiInCombined = ['四大超商', '超商通用', '任選超商', '即享券', '多選一', '通用券'].some(kw => normCombined.includes(kw));
+            const hasFourCvs = FOUR_CVS_KEYWORDS.some(kw => normCombined.includes(kw));
+
+            const isMulti = directMatches.length >= 2 || hasMultiInStore || hasMultiInCombined || hasFourCvs;
+
+            if (isMulti) {
+                const matchedSet = new Set(directMatches);
+                if (hasFourCvs) {
+                    const ruleNames = new Set(rules.map(r => r.name));
+                    FOUR_CVS_NAMES.forEach(name => {
+                        if (ruleNames.has(name)) matchedSet.add(name);
+                    });
+                }
+                // 確定為通用券時，再補抓品項／備註中明確列出的常用品牌
+                rules.forEach(r => {
+                    if (ruleMatchesText(combinedText, r)) matchedSet.add(r.name);
+                });
+                return { isMulti: true, isOther: false, tags: [MULTI_STORE_FILTER, ...matchedSet] };
+            }
+
+            if (directMatches.length === 1) {
+                return { isMulti: false, isOther: false, tags: [directMatches[0]] };
+            }
+
+            return { isMulti: false, isOther: true, tags: [OTHER_STORE_FILTER] };
+        };
+
+        // 搜尋比對（同時支援標準名稱與別名，例如搜 7-11 可找到 7-ELEVEN）
+        const ticketMatchesSearch = (ticket, query, storeRules) => {
+            const qRaw = String(query || '').trim();
+            if (!qRaw) return true;
+            const q = qRaw.toLowerCase();
+            const directHit =
+                ticket.storeName?.toLowerCase().includes(q) ||
+                ticket.itemName?.toLowerCase().includes(q)  ||
+                ticket.notes?.toLowerCase().includes(q)     ||
+                ticket.authCode?.toLowerCase().includes(q)  ||
+                ticket.source?.toLowerCase().includes(q);
+            if (directHit) return true;
+
+            const rules = Array.isArray(storeRules) && storeRules.length > 0 ? storeRules : DEFAULT_STORE_RULES;
+            const matchedRules = rules.filter(r => ruleMatchesText(qRaw, r));
+            if (matchedRules.length > 0) {
+                const info = classifyTicketStores(ticket, rules);
+                if (matchedRules.some(r => info.tags.includes(r.name))) return true;
+            }
+            if (MULTI_STORE_KEYWORDS.some(kw => kw.includes(q) || q.includes(kw))) {
+                const info = classifyTicketStores(ticket, rules);
+                if (info.isMulti) return true;
+            }
+            return false;
+        };
+
+        // ═══════════════════════════════════════════════════════════════════════
         //  TicketCard 元件
         // ═══════════════════════════════════════════════════════════════════════
         const TicketCard = ({ ticket, onToggleUsed, onViewDetails, onScanView, isExpired, isExpiringSoon, isRecentlyViewed }) => {
@@ -879,9 +999,13 @@
                         <div className="flex-shrink-0 w-20 h-20 bg-stone-100 rounded-lg overflow-hidden relative cursor-pointer" onClick={() => onScanView(ticket)}>
                             {ticket.imageUrl
                                 ? <img src={ticket.imageUrl} alt={ticket.itemName} className="w-full h-full object-cover"/>
-                                : <div className="w-full h-full flex flex-col items-center justify-center text-stone-300 gap-1">
-                                    <LucideTicket size={24}/><span className="text-[9px] font-bold tracking-wider">TEXT ONLY</span>
-                                  </div>
+                                : (ticket.url
+                                    ? <div className="w-full h-full flex flex-col items-center justify-center text-sky-500 bg-sky-50 gap-1">
+                                        <LucideLink size={22}/><span className="text-[9px] font-bold tracking-wider">純連結</span>
+                                      </div>
+                                    : <div className="w-full h-full flex flex-col items-center justify-center text-stone-300 gap-1">
+                                        <LucideTicket size={24}/><span className="text-[9px] font-bold tracking-wider">TEXT ONLY</span>
+                                      </div>)
                             }
                             <div className="absolute inset-0 bg-black/0 hover:bg-black/10 transition-colors flex items-center justify-center">
                                 <LucideScan className="text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow-md" size={20}/>
@@ -915,6 +1039,11 @@
                                     </span>
                                 </div>
                                 {ticket.price ? <div className="text-xs text-stone-400 font-medium">NT$ {ticket.price}</div> : null}
+                                {!ticket.imageUrl && ticket.url && (
+                                    <div className="text-[10px] text-sky-600 bg-sky-50 border border-sky-100 px-1.5 py-0.5 rounded font-bold flex items-center gap-0.5">
+                                        <LucideLink size={9}/><span>連結</span>
+                                    </div>
+                                )}
                             </div>
                         </div>
                         {/* 操作按鈕 */}
@@ -946,6 +1075,7 @@
         const DRIVE_ENABLED_KEY    = 'e_ticket_wallet_drive_enabled';  // 新增
         const LINE_TOKEN_KEY       = 'e_ticket_wallet_line_token';     // 新增 LINE Token
         const LINE_USERID_KEY      = 'e_ticket_wallet_line_userid';    // 新增 LINE User ID
+        const STORE_RULES_KEY      = 'e_ticket_wallet_store_rules';    // 新增 常用店家與別名規則
 
         // ═══════════════════════════════════════════════════════════════════════
         //  圖片縮放與拖曳組件 (ZoomableImage)
@@ -1088,6 +1218,11 @@
             const [showLineToken, setShowLineToken] = useState(false);  // LINE Token 顯示/隱藏
             const [activeTab,     setActiveTab]     = useState('available');
             const [searchQuery,   setSearchQuery]   = useState('');
+            const [selectedStore, setSelectedStore] = useState(null);   // null=全部, 字串=標準店家名, __MULTI__, __OTHER__
+            const [storeRules,    setStoreRules]    = useState(DEFAULT_STORE_RULES);
+            const [storeFormName, setStoreFormName] = useState('');
+            const [storeFormAliases, setStoreFormAliases] = useState('');
+            const [storeEditIdx,  setStoreEditIdx]  = useState(null);
             const [isUploading,   setIsUploading]   = useState(false);
             const [uploadStatus,  setUploadStatus]  = useState('');
             const [error,         setError]         = useState(null);
@@ -1097,6 +1232,10 @@
             const [lastSyncTime,  setLastSyncTime]  = useState(null);
             const [lastBkTime,    setLastBkTime]    = useState(null);
             const [detailsId,     setDetailsId]     = useState(null);
+            const [editingTicket, setEditingTicket] = useState(null);   // 獨立草稿物件（避免被背景同步覆蓋）
+            const [isNewDraft,    setIsNewDraft]    = useState(false);  // 是否為尚未寫入清單的新票券草稿
+            const [ocrNotice,     setOcrNotice]     = useState(null);   // { type: 'success'|'error'|'info', message }
+            const [isSavingDetails, setIsSavingDetails] = useState(false);
             const [scanId,        setScanId]        = useState(null);
             const [recentlyId,    setRecentlyId]    = useState(null);
             const [showSettings,  setShowSettings]  = useState(false);
@@ -1114,9 +1253,16 @@
 
             const fileInputRef   = useRef(null);
             const importFileRef  = useRef(null);
+            const ticketsRef     = useRef([]);
 
-            const detailsTicket = useMemo(() => tickets.find(t => t.id === detailsId) || null, [tickets, detailsId]);
-            const scanTicket    = useMemo(() => tickets.find(t => t.id === scanId)    || null, [tickets, scanId]);
+            useEffect(() => { ticketsRef.current = tickets; }, [tickets]);
+
+            const detailsTicket = editingTicket;
+            const scanTicket    = useMemo(() => {
+                if (!scanId) return null;
+                if (editingTicket && editingTicket.id === scanId) return editingTicket;
+                return tickets.find(t => t.id === scanId) || null;
+            }, [tickets, editingTicket, scanId]);
             const isDriveReady  = driveEnabled && gasUrl.startsWith('https://script.google.com/');
 
             // ── 初始化載入 ────────────────────────────────────────────────────
@@ -1130,6 +1276,14 @@
                     if (sv(DRIVE_ENABLED_KEY)) setDriveEnabled(sv(DRIVE_ENABLED_KEY) === 'true');
                     if (sv(LINE_TOKEN_KEY))  setLineToken(sv(LINE_TOKEN_KEY));
                     if (sv(LINE_USERID_KEY)) setLineUserId(sv(LINE_USERID_KEY));
+                    if (sv(STORE_RULES_KEY)) {
+                        try {
+                            const parsedRules = JSON.parse(sv(STORE_RULES_KEY));
+                            if (Array.isArray(parsedRules) && parsedRules.length > 0) {
+                                setStoreRules(parsedRules);
+                            }
+                        } catch(e) { console.error('Store rules load error', e); }
+                    }
                     setLastSyncTime(sv(LAST_SYNC_KEY));
                     setLastBkTime(sv(LAST_BACKUP_KEY));
 
@@ -1228,6 +1382,10 @@
             useEffect(() => { localStorage.setItem(DRIVE_ENABLED_KEY, driveEnabled.toString()); }, [driveEnabled]);
             useEffect(() => { localStorage.setItem(LINE_TOKEN_KEY,  lineToken);  }, [lineToken]);
             useEffect(() => { localStorage.setItem(LINE_USERID_KEY, lineUserId); }, [lineUserId]);
+            useEffect(() => {
+                if (!isLoaded) return;
+                localStorage.setItem(STORE_RULES_KEY, JSON.stringify(storeRules));
+            }, [storeRules, isLoaded]);
 
             // ── 票券資料持久化 ────────────────────────────────────────────────
             useEffect(() => {
@@ -1235,7 +1393,7 @@
                 set(STORAGE_KEY, tickets).catch(() => setError('儲存失敗，請檢查裝置空間'));
             }, [tickets, isLoaded]);
 
-            // ── 同步至 Google Sheet 通用函數 ──────────────────────────────────────
+            // ── 同步至 Google Sheet 通用函數（V3.8.0 安全合併）────────────────────
             const syncTicketsToCloud = async (ticketsList) => {
                 if (!gasUrl || !gasUrl.startsWith('https://script.google.com/')) return;
                 try {
@@ -1248,17 +1406,26 @@
                     });
                     if (res.ok) {
                         const data = await res.json();
-                        if (data.success && data.tickets) {
-                            // 🌟 雙向同步：將雲端合併後的最新票券清單（例如已被標記已使用）回寫到前端 state
-                            // 補回本地的 base64 圖片
-                            const imgMap = {};
-                            ticketsList.forEach(t => { if (t.imageUrl) imgMap[t.id] = t.imageUrl; });
-                            
-                            const updatedTickets = data.tickets.map(t => ({
-                                ...t,
-                                imageUrl: imgMap[t.id] || ''
+                        if (data.success && Array.isArray(data.tickets)) {
+                            // 🌟 V3.8.0 安全合併：只合併雲端有權決定的狀態欄位，絕不覆蓋本機文字欄位或刪除新票券
+                            const cloudStatusMap = {};
+                            data.tickets.forEach(ct => {
+                                cloudStatusMap[String(ct.id)] = {
+                                    isUsed: ct.isUsed,
+                                    usedDate: ct.usedDate,
+                                    alertSentStatus: ct.alertSentStatus
+                                };
+                            });
+                            setTickets(prev => prev.map(t => {
+                                const cloud = cloudStatusMap[String(t.id)];
+                                if (!cloud) return t;
+                                return {
+                                    ...t,
+                                    isUsed: cloud.isUsed ? true : t.isUsed,
+                                    usedDate: cloud.isUsed ? (cloud.usedDate || t.usedDate) : t.usedDate,
+                                    alertSentStatus: cloud.alertSentStatus || t.alertSentStatus || ''
+                                };
                             }));
-                            setTickets(updatedTickets);
                         }
                     }
                     const now = new Date().toLocaleString();
@@ -1358,7 +1525,7 @@
                 if (e.target) e.target.value = '';
             };
 
-            // ── 掃描票券（Gemini OCR + Drive 上傳）────────────────────────────
+            // ── 掃描票券（V3.8.0：僅先做壓縮 + Gemini OCR，按儲存時才上傳 Drive 與同步雲端）──
             const handleFileUpload = async e => {
                 const file = e.target.files?.[0]; if (!file) return;
                 setRecentlyId(null); setIsUploading(true); setError(null); setUploadStatus('讀取圖片中...');
@@ -1379,7 +1546,7 @@
                             canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
                             const b64 = canvas.toDataURL('image/jpeg', 0.4);
 
-                            // 產生票券 id（先佔位）
+                            // 產生票券 id（先存在草稿，取消關閉不會留下垃圾資料或重複圖片）
                             const newId = Date.now().toString();
 
                             let data = {
@@ -1387,48 +1554,30 @@
                                 expiryDate: new Date().toISOString().split('T')[0],
                                 price: 0, source: '', rawText: ''
                             };
-                            let driveFileId = undefined;
+                            let notice = { type: 'info', message: '尚未設定 Gemini API Key，請手動填寫後按儲存變更。' };
 
-                            // ① & ② 並行執行 Gemini AI 辨識與上傳至 Google Drive
-                            setUploadStatus('⚡ AI 辨識與雲端備份並行處理中...');
-                            
-                            const promises = [];
-                            
-                            // 建立 AI 辨識 promise
-                            let ocrPromise = Promise.resolve(null);
                             if (geminiKey) {
-                                ocrPromise = extractTicketDataWithGemini(b64, geminiKey).catch(ocrErr => {
+                                setUploadStatus('✨ AI 辨識票券資訊中...');
+                                try {
+                                    const storeNames = storeRules.map(r => r.name).filter(Boolean);
+                                    const ocrResult = await extractTicketDataWithGemini(b64, geminiKey, storeNames);
+                                    if (ocrResult) {
+                                        data = ocrResult;
+                                        notice = { type: 'success', message: '✨ AI 辨識完成！請確認內容，按下「儲存變更」後才會上傳雲端。' };
+                                    } else {
+                                        notice = { type: 'error', message: '⚠️ AI 未能辨識出文字，請手動填寫後按「儲存變更」。' };
+                                    }
+                                } catch (ocrErr) {
                                     console.error('Gemini error:', ocrErr);
                                     setError(`AI 辨識失敗：${ocrErr.message}，請手動填寫`);
-                                    return null;
-                                });
-                            }
-                            promises.push(ocrPromise);
-                            
-                            // 建立 Drive 上傳 promise
-                            let drivePromise = Promise.resolve(null);
-                            if (isDriveReady) {
-                                drivePromise = uploadImageToDrive(gasUrl, b64, newId).catch(driveErr => {
-                                    console.error('Drive upload error:', driveErr);
-                                    return null;
-                                });
-                            }
-                            promises.push(drivePromise);
-                            
-                            // 等待並行任務完成
-                            const [ocrResult, driveResult] = await Promise.all(promises);
-                            
-                            if (ocrResult) {
-                                data = ocrResult;
-                            }
-                            if (driveResult && driveResult.fileId) {
-                                driveFileId = driveResult.fileId;
+                                    notice = { type: 'error', message: `⚠️ AI 辨識失敗（${ocrErr.message}），請手動填寫後按「儲存變更」。` };
+                                }
                             }
 
-                            setUploadStatus('✅ 完成！');
+                            setUploadStatus('✅ 準備完成！');
 
-                            // ③  建立票券物件
-                            const newTicket = {
+                            // 建立獨立草稿物件（尚未寫入 tickets，也尚未上傳 Drive）
+                            const newDraft = {
                                 id:          newId,
                                 storeName:   data.storeName,
                                 itemName:    data.itemName,
@@ -1441,23 +1590,19 @@
                                 isNoExpiry:  false,
                                 usedAt:      undefined,
                                 source:      data.source || '',
-                                owner:       '自己',      // 新增：預設提醒對象為自己
-                                driveFileId: driveFileId, // Drive 檔案 ID（可能為 undefined）
+                                owner:       '自己',
+                                driveFileId: undefined,
                                 url:         '',
                                 alertTime:   '',
                                 alertSentStatus: ''
                             };
 
-                            setTickets(prev => [newTicket, ...prev]);
-                            syncTicketsToCloud([newTicket, ...tickets]); // 新增：圖片掃描成功後自動同步至雲端
-                            setDetailsId(newTicket.id);
+                            setEditingTicket(newDraft);
+                            setIsNewDraft(true);
+                            setDraftId(newId);
+                            setDetailsId(newId);
+                            setOcrNotice(notice);
                             setActiveTab('available');
-
-                            // 提示概略報告
-                            setTimeout(() => {
-                                alert(`🎉 票券已辨識成功並同步雲端！\n\n店家：${newTicket.storeName || '未辨識出'}\n品項：${newTicket.itemName || '未辨識出'}\n到期日：${newTicket.isNoExpiry ? '∞ 無期限' : (newTicket.expiryDate || '未辨識出')}\n金額：${newTicket.price ? newTicket.price + ' 元' : '無'}`);
-                            }, 300);
-
                         } catch(err) {
                             console.error(err); setError('圖片處理失敗');
                         } finally {
@@ -1471,48 +1616,85 @@
                 if (fileInputRef.current) fileInputRef.current.value = '';
             };
 
-            // ── 手動新增 ──────────────────────────────────────────────────────
+            // ── 手動新增（V3.8.0：使用獨立草稿，按儲存才寫入清單）────────────
             const handleAddManual = () => {
-                const newTicket = {
-                    id: Date.now().toString(), storeName: '', itemName: '',
+                const newId = Date.now().toString();
+                const newDraft = {
+                    id: newId, storeName: '', itemName: '',
                     expiryDate: new Date().toISOString().split('T')[0],
                     price: undefined, imageUrl: '', isUsed: false,
                     createdAt: Date.now(), notes: '', isNoExpiry: false,
                     usedAt: undefined, usedDate: undefined, source: '',
-                    owner: '自己', // 新增：預設提醒對象為自己
+                    owner: '自己',
                     url: '', alertTime: '', alertSentStatus: ''
                 };
-                setTickets(prev => [newTicket, ...prev]);
-                setDetailsId(newTicket.id); setDraftId(newTicket.id);
-                setActiveTab('available'); setRecentlyId(null);
+                setEditingTicket(newDraft);
+                setIsNewDraft(true);
+                setDraftId(newId);
+                setDetailsId(newId);
+                setOcrNotice(null);
+                setActiveTab('available');
+                setRecentlyId(null);
             };
 
-            const handleCloseDetails = save => {
-                if (draftId && detailsId === draftId) {
-                    if (!save) {
-                        setTickets(prev => prev.filter(t => t.id !== draftId));
-                    } else {
-                        syncTicketsToCloud(tickets); // 手動新增票券點儲存時自動同步
-                        const ticket = tickets.find(t => t.id === draftId);
-                        if (ticket) {
-                            setTimeout(() => {
-                                alert(`💾 手動新增票券成功！\n\n店家：${ticket.storeName || '未填寫'}\n品項：${ticket.itemName || '未填寫'}`);
-                            }, 300);
-                        }
-                    }
+            const handleCloseDetails = async save => {
+                if (isSavingDetails) return;
+                if (!save || !editingTicket) {
+                    // 放棄編輯或取消新草稿：直接清空，不更動主清單與雲端
+                    setEditingTicket(null);
+                    setIsNewDraft(false);
                     setDraftId(null);
-                } else {
-                    if (save) {
-                        syncTicketsToCloud(tickets); // 編輯票券點儲存時自動同步
-                        const ticket = tickets.find(t => t.id === detailsId);
-                        if (ticket) {
-                            setTimeout(() => {
-                                alert(`💾 票券「${ticket.storeName || ''} - ${ticket.itemName || ''}」已成功儲存並同步雲端！`);
-                            }, 300);
+                    setDetailsId(null);
+                    setOcrNotice(null);
+                    return;
+                }
+
+                setIsSavingDetails(true);
+                const ticketToSave = { ...editingTicket };
+                let driveWarning = '';
+
+                try {
+                    // 若是新截圖（Base64 且尚未上傳 Drive），在按下儲存變更時才上傳至雲端硬碟
+                    const needsDriveUpload = isDriveReady &&
+                        ticketToSave.imageUrl &&
+                        ticketToSave.imageUrl.startsWith('data:') &&
+                        !ticketToSave.driveFileId;
+                    if (needsDriveUpload) {
+                        try {
+                            const driveResult = await uploadImageToDrive(gasUrl, ticketToSave.imageUrl, ticketToSave.id);
+                            if (driveResult && driveResult.fileId) {
+                                ticketToSave.driveFileId = driveResult.fileId;
+                            }
+                        } catch (driveErr) {
+                            console.error('Drive upload error:', driveErr);
+                            driveWarning = '\n\n⚠️ 注意：圖片備份至 Google Drive 失敗，文字資料已先幫您儲存在本機。';
                         }
                     }
+
+                    const wasNew = isNewDraft;
+                    const currentTickets = ticketsRef.current;
+                    const exists = currentTickets.some(t => t.id === ticketToSave.id);
+                    const nextTickets = (wasNew || !exists)
+                        ? [ticketToSave, ...currentTickets.filter(t => t.id !== ticketToSave.id)]
+                        : currentTickets.map(t => t.id === ticketToSave.id ? ticketToSave : t);
+
+                    ticketsRef.current = nextTickets;
+                    setTickets(nextTickets);
+                    syncTicketsToCloud(nextTickets);
+
+                    setEditingTicket(null);
+                    setIsNewDraft(false);
+                    setDraftId(null);
+                    setDetailsId(null);
+                    setOcrNotice(null);
+
+                    const label = wasNew ? '新增' : '儲存';
+                    setTimeout(() => {
+                        alert(`💾 票券「${ticketToSave.storeName || '未填寫'} - ${ticketToSave.itemName || '未填寫'}」已成功${label}並同步雲端！${driveWarning}`);
+                    }, 200);
+                } finally {
+                    setIsSavingDetails(false);
                 }
-                setDetailsId(null);
             };
 
             // ── 標記已使用（同步移動 Drive 截圖）────────────────────────────
@@ -1553,6 +1735,17 @@
 
             // ── 刪除票券（保留 Drive 上的圖片備份，不執行實體刪除）──────────────────────────────
             const deleteTicket = id => {
+                // 若是尚未儲存的新草稿，直接丟棄不觸發雲端同步
+                if (isNewDraft && editingTicket && editingTicket.id === id) {
+                    if (!window.confirm('確定要放棄這筆尚未儲存的新票券嗎？')) return;
+                    setEditingTicket(null);
+                    setIsNewDraft(false);
+                    setDraftId(null);
+                    setDetailsId(null);
+                    setOcrNotice(null);
+                    return;
+                }
+
                 const ticket = tickets.find(t => t.id === id);
                 if (!ticket) return;
                 
@@ -1567,7 +1760,10 @@
                     syncTicketsToCloud(updated); // 刪除票券時自動同步
                     return updated;
                 });
+                setEditingTicket(null);
+                setIsNewDraft(false);
                 setDetailsId(null);
+                setOcrNotice(null);
                 if (id === draftId) setDraftId(null);
 
                 setTimeout(() => {
@@ -1589,30 +1785,128 @@
                 setRecentlyId(null); setShowDelAll(false);
             };
 
+            // V3.8.0：編輯視窗一律修改獨立草稿，不會被背景同步覆蓋
             const updateField = (id, field, value) =>
-                setTickets(prev => prev.map(t => t.id === id ? { ...t, [field]: value } : t));
+                setEditingTicket(prev => (prev && prev.id === id ? { ...prev, [field]: value } : prev));
 
-            const handleOpenDetails = t => { setRecentlyId(null); setDetailsId(t.id); };
+            const handleOpenDetails = t => {
+                setRecentlyId(null);
+                setEditingTicket({ ...t });
+                setIsNewDraft(false);
+                setDraftId(null);
+                setDetailsId(t.id);
+                setOcrNotice(null);
+            };
             const handleOpenScan    = t => { setRecentlyId(null); setScanId(t.id); };
             const handleCloseScan   = () => { if (scanId) { setRecentlyId(scanId); setScanId(null); } };
 
-            // ── 過濾 & 排序 ───────────────────────────────────────────────────
+            // ── 常用店家與別名管理 CRUD（V3.8.0）───────────────────────────────
+            const handleSaveStoreRule = () => {
+                const name = storeFormName.trim();
+                if (!name) { alert('請輸入店家標準名稱'); return; }
+                const parsedAliases = storeFormAliases
+                    .split(/[,，、\n]/)
+                    .map(s => s.trim())
+                    .filter(Boolean);
+                // 確保標準名稱本身也在別名列表中，且去重
+                const aliasSet = new Set([name, ...parsedAliases]);
+                const newRule = { name, aliases: Array.from(aliasSet) };
+
+                setStoreRules(prev => {
+                    const next = [...prev];
+                    if (storeEditIdx !== null && storeEditIdx >= 0 && storeEditIdx < next.length) {
+                        next[storeEditIdx] = newRule;
+                    } else {
+                        const dupIdx = next.findIndex(r => r.name.toLowerCase() === name.toLowerCase());
+                        if (dupIdx >= 0) next[dupIdx] = newRule;
+                        else next.push(newRule);
+                    }
+                    return next;
+                });
+                setStoreFormName('');
+                setStoreFormAliases('');
+                setStoreEditIdx(null);
+            };
+
+            const handleEditStoreRule = idx => {
+                const r = storeRules[idx];
+                if (!r) return;
+                setStoreEditIdx(idx);
+                setStoreFormName(r.name);
+                setStoreFormAliases((r.aliases || []).filter(a => a !== r.name).join(', '));
+            };
+
+            const handleDeleteStoreRule = idx => {
+                const r = storeRules[idx];
+                if (!r) return;
+                if (!window.confirm(`確定要刪除常用店家「${r.name}」嗎？`)) return;
+                setStoreRules(prev => prev.filter((_, i) => i !== idx));
+                if (selectedStore === r.name) setSelectedStore(null);
+                if (storeEditIdx === idx) {
+                    setStoreEditIdx(null);
+                    setStoreFormName('');
+                    setStoreFormAliases('');
+                }
+            };
+
+            const handleResetStoreRules = () => {
+                if (!window.confirm('確定要恢復預設的 8 間常用店家與別名清單嗎？')) return;
+                setStoreRules(DEFAULT_STORE_RULES);
+                setSelectedStore(null);
+                setStoreEditIdx(null);
+                setStoreFormName('');
+                setStoreFormAliases('');
+            };
+
+            // ── 過濾、店家分類統計 & 排序 ─────────────────────────────────────
+            const tabTickets = useMemo(() => tickets.filter(t => {
+                const exp = checkIsExpired(t.expiryDate, t.isNoExpiry);
+                if (activeTab === 'available') return !t.isUsed && !exp;
+                if (activeTab === 'used')      return t.isUsed;
+                if (activeTab === 'expired')   return !t.isUsed && exp;
+                return true;
+            }), [tickets, activeTab]);
+
+            const storeFilterButtons = useMemo(() => {
+                const counts = new Map();
+                tabTickets.forEach(t => {
+                    const info = classifyTicketStores(t, storeRules);
+                    info.tags.forEach(tag => {
+                        counts.set(tag, (counts.get(tag) || 0) + 1);
+                    });
+                });
+                const list = [];
+                counts.forEach((count, key) => {
+                    if (count <= 0) return;
+                    let label = key;
+                    if (key === MULTI_STORE_FILTER) label = '通用／多通路';
+                    else if (key === OTHER_STORE_FILTER) label = '其他';
+                    list.push({ key, label, count });
+                });
+                // 依數量由多到少排列；同數量時「通用」與「其他」放後，其餘依筆畫/字典順序
+                list.sort((a, b) => {
+                    if (b.count !== a.count) return b.count - a.count;
+                    const rank = k => (k === OTHER_STORE_FILTER ? 2 : k === MULTI_STORE_FILTER ? 1 : 0);
+                    if (rank(a.key) !== rank(b.key)) return rank(a.key) - rank(b.key);
+                    return a.label.localeCompare(b.label, 'zh-Hant');
+                });
+                return list;
+            }, [tabTickets, storeRules]);
+
+            // 切換分頁後，若原本選中的店家在新分頁已沒有票券，自動切回「全部」
+            useEffect(() => {
+                if (selectedStore && !storeFilterButtons.some(b => b.key === selectedStore)) {
+                    setSelectedStore(null);
+                }
+            }, [selectedStore, storeFilterButtons]);
+
             const filteredTickets = useMemo(() => {
-                const q = searchQuery.toLowerCase();
-                return tickets
-                    .filter(t =>
-                        t.storeName?.toLowerCase().includes(q) ||
-                        t.itemName?.toLowerCase().includes(q)  ||
-                        t.notes?.toLowerCase().includes(q)     ||
-                        t.authCode?.toLowerCase().includes(q)  ||
-                        t.source?.toLowerCase().includes(q)
-                    )
+                return tabTickets
+                    .filter(t => ticketMatchesSearch(t, searchQuery, storeRules))
                     .filter(t => {
-                        const exp = checkIsExpired(t.expiryDate, t.isNoExpiry);
-                        if (activeTab === 'available') return !t.isUsed && !exp;
-                        if (activeTab === 'used')      return t.isUsed;
-                        if (activeTab === 'expired')   return !t.isUsed && exp;
-                        return true;
+                        if (!selectedStore) return true;
+                        const info = classifyTicketStores(t, storeRules);
+                        return info.tags.includes(selectedStore);
                     })
                     .sort((a, b) => {
                         if (activeTab === 'used') {
@@ -1624,7 +1918,7 @@
                         if (a.isNoExpiry) return 1; if (b.isNoExpiry) return -1;
                         return a.expiryDate.localeCompare(b.expiryDate);
                     });
-            }, [tickets, searchQuery, activeTab]);
+            }, [tabTickets, searchQuery, selectedStore, storeRules, activeTab]);
 
             const tabCounts = useMemo(() => ({
                 available: tickets.filter(t => !t.isUsed && !checkIsExpired(t.expiryDate, t.isNoExpiry)).length,
@@ -1807,12 +2101,54 @@
                                     <LucideSettings size={20}/>
                                 </button>
                             </div>
-                            <div className="mb-6">
+                            <div className="mb-3 relative">
                                 <input type="text" placeholder="搜尋名稱、店家、備註..."
-                                    className="w-full px-4 py-2 bg-white border border-stone-200 rounded-lg focus:border-stone-800 transition-all text-stone-700 outline-none placeholder-stone-400 text-sm"
+                                    className="w-full pl-4 pr-10 py-2 bg-white border border-stone-200 rounded-lg focus:border-stone-800 transition-all text-stone-700 outline-none placeholder-stone-400 text-sm"
                                     value={searchQuery} onChange={e => { setRecentlyId(null); setSearchQuery(e.target.value); }}
                                 />
+                                {searchQuery && (
+                                    <button
+                                        type="button"
+                                        aria-label="清除搜尋文字"
+                                        onClick={() => { setRecentlyId(null); setSearchQuery(''); }}
+                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-stone-400 hover:text-stone-700 hover:bg-stone-100 transition-colors"
+                                    >
+                                        <LucideX size={16}/>
+                                    </button>
+                                )}
                             </div>
+                            {/* ── 常用店家快速篩選按鈕列（V3.8.0）── */}
+                            {tabTickets.length > 0 && (
+                                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-3 mb-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => { setRecentlyId(null); setSelectedStore(null); }}
+                                        className={`flex-shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition-all flex items-center gap-1
+                                            ${!selectedStore ? 'bg-stone-800 text-white border-stone-800 shadow-sm' : 'bg-white text-stone-600 border-stone-200 hover:border-stone-400'}`}
+                                    >
+                                        <span>全部</span>
+                                        <span className={`text-[10px] ${!selectedStore ? 'text-stone-300' : 'text-stone-400'}`}>{tabTickets.length}</span>
+                                    </button>
+                                    {storeFilterButtons.map(btn => {
+                                        const active = selectedStore === btn.key;
+                                        const isMultiBtn = btn.key === MULTI_STORE_FILTER;
+                                        return (
+                                            <button
+                                                key={btn.key}
+                                                type="button"
+                                                onClick={() => { setRecentlyId(null); setSelectedStore(active ? null : btn.key); }}
+                                                className={`flex-shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition-all flex items-center gap-1
+                                                    ${active
+                                                        ? (isMultiBtn ? 'bg-sky-600 text-white border-sky-600 shadow-sm' : 'bg-stone-800 text-white border-stone-800 shadow-sm')
+                                                        : (isMultiBtn ? 'bg-sky-50 text-sky-700 border-sky-200 hover:border-sky-400' : 'bg-white text-stone-600 border-stone-200 hover:border-stone-400')}`}
+                                            >
+                                                <span>{btn.label}</span>
+                                                <span className={`text-[10px] ${active ? 'text-white/75' : (isMultiBtn ? 'text-sky-500' : 'text-stone-400')}`}>{btn.count}</span>
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+                            )}
                             <div className="flex p-1 bg-stone-200/50 rounded-xl">
                                 {['available','used','expired'].map(tab => (
                                     <button key={tab}
@@ -1932,21 +2268,38 @@
 
                     {/* ══ Modal：票券詳情 / 編輯 ════════════════════════════════ */}
                     {detailsTicket && (
-                        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-stone-900/40 backdrop-blur-sm sm:p-6" onClick={() => handleCloseDetails(false)}>
+                        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-stone-900/40 backdrop-blur-sm sm:p-6" onClick={() => !isSavingDetails && handleCloseDetails(false)}>
                             <div className="bg-white w-full max-w-sm sm:rounded-2xl rounded-t-2xl shadow-2xl flex flex-col max-h-[90vh] overflow-y-auto animate-in slide-in-from-bottom duration-300" onClick={e => e.stopPropagation()}>
                                 {/* 標題列 */}
                                 <div className="sticky top-0 bg-white z-10 px-6 py-4 border-b border-stone-100 flex justify-between items-center rounded-t-2xl">
                                     <h3 className="text-lg font-bold text-stone-800 flex items-center gap-2">
                                         <LucideEdit3 size={20} className="text-stone-400"/>
-                                        {draftId === detailsTicket.id ? '新增 Coupon' : '編輯票券'}
+                                        {isNewDraft ? '新增 Coupon' : '編輯票券'}
                                     </h3>
                                     <div className="flex gap-1">
-                                        <button onClick={() => deleteTicket(detailsTicket.id)} className="text-stone-300 hover:text-red-500 hover:bg-red-50 p-2 rounded-full transition-colors"><LucideTrash2 size={18}/></button>
-                                        <button onClick={() => handleCloseDetails(false)} className="text-stone-300 hover:text-stone-800 hover:bg-stone-100 p-2 rounded-full transition-colors"><LucideX size={18}/></button>
+                                        <button onClick={() => deleteTicket(detailsTicket.id)} disabled={isSavingDetails} className="text-stone-300 hover:text-red-500 hover:bg-red-50 p-2 rounded-full transition-colors disabled:opacity-40"><LucideTrash2 size={18}/></button>
+                                        <button onClick={() => handleCloseDetails(false)} disabled={isSavingDetails} className="text-stone-300 hover:text-stone-800 hover:bg-stone-100 p-2 rounded-full transition-colors disabled:opacity-40"><LucideX size={18}/></button>
                                     </div>
                                 </div>
 
                                 <div className="p-6 space-y-5">
+                                    {/* AI 辨識結果提示條（不搶焦點） */}
+                                    {ocrNotice && (
+                                        <div className={`rounded-xl px-3.5 py-2.5 text-xs flex items-start gap-2 border ${
+                                            ocrNotice.type === 'success'
+                                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                                : ocrNotice.type === 'error'
+                                                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                                    : 'bg-stone-50 border-stone-200 text-stone-600'
+                                        }`}>
+                                            {ocrNotice.type === 'success' && <LucideSparkles size={14} className="mt-0.5 flex-shrink-0 text-emerald-500"/>}
+                                            {ocrNotice.type === 'error' && <LucideAlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-amber-500"/>}
+                                            {ocrNotice.type === 'info' && <LucideAlertCircle size={14} className="mt-0.5 flex-shrink-0 text-stone-400"/>}
+                                            <span className="flex-grow leading-relaxed">{ocrNotice.message}</span>
+                                            <button type="button" onClick={() => setOcrNotice(null)} className="opacity-50 hover:opacity-100 flex-shrink-0"><LucideX size={12}/></button>
+                                        </div>
+                                    )}
+
                                     {/* 截圖縮圖 */}
                                     <div className="w-full aspect-video overflow-hidden rounded-lg bg-stone-100 border border-stone-100 relative group cursor-pointer" onClick={() => handleOpenScan(detailsTicket)}>
                                         {detailsTicket.imageUrl
@@ -1974,7 +2327,7 @@
                                     <div>
                                         <label className="flex items-center gap-1.5 text-[10px] tracking-widest text-stone-400 uppercase font-bold mb-2"><LucideStore size={12}/>使用店家</label>
                                         <input type="text" className="w-full text-sm border-b border-stone-200 focus:border-stone-800 outline-none pb-1 font-medium bg-transparent placeholder-stone-300 text-stone-800"
-                                            placeholder="例如：星巴克" value={detailsTicket.storeName}
+                                            placeholder="例如：7-11、星巴克、四大超商通用" value={detailsTicket.storeName}
                                             onChange={e => updateField(detailsTicket.id, 'storeName', e.target.value)}/>
                                     </div>
 
@@ -2074,9 +2427,13 @@
                                         </div>
                                     </div>
 
-                                    <button onClick={() => handleCloseDetails(true)}
-                                        className="w-full py-3.5 rounded-xl bg-stone-800 text-white font-medium text-sm tracking-widest active:scale-[0.98] transition-all hover:bg-stone-700 hover:shadow-lg">
-                                        儲存變更
+                                    <button onClick={() => handleCloseDetails(true)} disabled={isSavingDetails}
+                                        className={`w-full py-3.5 rounded-xl bg-stone-800 text-white font-medium text-sm tracking-widest transition-all flex items-center justify-center gap-2
+                                            ${isSavingDetails ? 'opacity-70 cursor-wait' : 'active:scale-[0.98] hover:bg-stone-700 hover:shadow-lg'}`}>
+                                        {isSavingDetails
+                                            ? <><LucideLoader2 size={16} className="animate-spin"/><span>儲存並上傳中...</span></>
+                                            : <span>儲存變更</span>
+                                        }
                                     </button>
                                 </div>
                             </div>
@@ -2243,6 +2600,79 @@
 
                                     <div className="w-full h-px bg-stone-100"/>
 
+                                    {/* 常用店家與別名管理（V3.8.0） */}
+                                    <div className="space-y-3">
+                                        <div className="flex items-center justify-between">
+                                            <label className="text-xs font-bold text-stone-500 uppercase tracking-widest flex items-center gap-1.5">
+                                                <LucideStore size={14} className="text-pink-400"/>
+                                                常用店家與別名
+                                            </label>
+                                            <button type="button" onClick={handleResetStoreRules}
+                                                className="text-[10px] text-stone-400 hover:text-stone-700 underline">
+                                                恢復預設
+                                            </button>
+                                        </div>
+
+                                        {/* 現有清單 */}
+                                        <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                                            {storeRules.map((rule, idx) => (
+                                                <div key={`${rule.name}-${idx}`} className={`flex items-start justify-between gap-2 p-2.5 rounded-xl border text-xs ${storeEditIdx === idx ? 'bg-pink-50 border-pink-200' : 'bg-stone-50 border-stone-100'}`}>
+                                                    <div className="min-w-0 flex-grow">
+                                                        <p className="font-bold text-stone-800 truncate">{rule.name}</p>
+                                                        <p className="text-[10px] text-stone-400 break-words mt-0.5">
+                                                            {(rule.aliases || []).filter(a => a !== rule.name).join('、') || '無額外別名'}
+                                                        </p>
+                                                    </div>
+                                                    <div className="flex items-center gap-1 flex-shrink-0">
+                                                        <button type="button" onClick={() => handleEditStoreRule(idx)}
+                                                            className="p-1 text-stone-400 hover:text-stone-700 hover:bg-white rounded" title="編輯">
+                                                            <LucideEdit3 size={13}/>
+                                                        </button>
+                                                        <button type="button" onClick={() => handleDeleteStoreRule(idx)}
+                                                            className="p-1 text-stone-300 hover:text-red-500 hover:bg-red-50 rounded" title="刪除">
+                                                            <LucideTrash2 size={13}/>
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+
+                                        {/* 新增／編輯表單 */}
+                                        <div className="bg-stone-50 border border-stone-200 rounded-xl p-3 space-y-2">
+                                            <input
+                                                type="text"
+                                                value={storeFormName}
+                                                onChange={e => setStoreFormName(e.target.value)}
+                                                placeholder="標準名稱（例如：全聯）"
+                                                className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-lg text-xs outline-none focus:border-stone-800 text-stone-800"
+                                            />
+                                            <input
+                                                type="text"
+                                                value={storeFormAliases}
+                                                onChange={e => setStoreFormAliases(e.target.value)}
+                                                placeholder="別名，逗號分隔（例：PX Mart, 全聯福利中心）"
+                                                className="w-full px-2.5 py-2 bg-white border border-stone-200 rounded-lg text-xs outline-none focus:border-stone-800 text-stone-800"
+                                            />
+                                            <div className="flex gap-2">
+                                                <button type="button" onClick={handleSaveStoreRule}
+                                                    className="flex-1 py-2 rounded-lg bg-stone-800 text-white text-xs font-medium hover:bg-stone-700 transition-colors">
+                                                    {storeEditIdx !== null ? '更新店家' : '+ 新增店家'}
+                                                </button>
+                                                {storeEditIdx !== null && (
+                                                    <button type="button" onClick={() => { setStoreEditIdx(null); setStoreFormName(''); setStoreFormAliases(''); }}
+                                                        className="px-3 py-2 rounded-lg bg-white border border-stone-200 text-stone-500 text-xs hover:bg-stone-100 transition-colors">
+                                                        取消
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                        <p className="text-[10px] text-stone-400 leading-relaxed">
+                                            💡 篩選按鈕、文字搜尋與 AI 辨識都會自動套用此清單。未列在清單中的店家會收進「其他」。
+                                        </p>
+                                    </div>
+
+                                    <div className="w-full h-px bg-stone-100"/>
+
                                     {/* 備份 */}
                                     <div className="space-y-2">
                                         <label className="text-xs font-bold text-stone-500 uppercase tracking-widest">備份資料</label>
@@ -2271,7 +2701,7 @@
 
                                     <div className="w-full h-px bg-stone-100"/>
                                     <div className="text-center">
-                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.7.12 · Gemini AI + Drive Sync</p>
+                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.8.0 · Gemini AI + Drive Sync</p>
                                     </div>
                                 </div>
                                 <input type="file" ref={importFileRef} onChange={handleImport} accept=".json" className="hidden"/>
