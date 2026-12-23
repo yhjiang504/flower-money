@@ -1265,6 +1265,11 @@
             const [recentlyId,    setRecentlyId]    = useState(null);
             const [showSettings,  setShowSettings]  = useState(false);
             const [showDelAll,    setShowDelAll]    = useState(false);
+            const [showLineAlerts, setShowLineAlerts] = useState(false);
+            const [lineAlertsTab,  setLineAlertsTab]  = useState('pending'); // 'pending' | 'sent'
+            const [lineAlertsData, setLineAlertsData] = useState({ pending: [], sent: [] });
+            const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
+            const [alertsError,    setAlertsError]    = useState('');
             const [draftId,       setDraftId]       = useState(null);
             const [redeemId,      setRedeemId]      = useState(null);       // URL 中傳入的票券 ID
             const [redeemGas,     setRedeemGas]     = useState(null);       // URL 中傳入的 GAS Web App URL
@@ -1476,6 +1481,45 @@
                 } finally {
                     setIsSyncing(false);
                 }
+            };
+
+            // ── 唯讀查詢 LINE 新增的提醒事項（V3.8.2）────────────────────────────
+            const fetchLineAlerts = async () => {
+                if (!gasUrl || !gasUrl.startsWith('https://script.google.com/')) {
+                    setAlertsError('請先到「設定」填入有效的 Google Apps Script 網址。');
+                    setLineAlertsData({ pending: [], sent: [] });
+                    return;
+                }
+                setIsLoadingAlerts(true);
+                setAlertsError('');
+                try {
+                    const separator = gasUrl.includes('?') ? '&' : '?';
+                    const url = `${gasUrl}${separator}action=getLineAlerts`;
+                    const res = await fetch(url, { method: 'GET', redirect: 'follow' });
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    const data = await res.json();
+                    if (!data.success) {
+                        throw new Error(data.error || '後端查詢失敗，請確認已部署最新 GAS 版本（V3.8.2）');
+                    }
+                    if (!Array.isArray(data.pending) && !Array.isArray(data.sent)) {
+                        throw new Error('尚未偵測到查詢介面，請將最新的 google_apps_script_latest.js 更新並部署為「新版本」。');
+                    }
+                    setLineAlertsData({
+                        pending: Array.isArray(data.pending) ? data.pending : [],
+                        sent: Array.isArray(data.sent) ? data.sent : []
+                    });
+                } catch (e) {
+                    console.error('Fetch LINE alerts error:', e);
+                    setAlertsError(`讀取失敗：${e.message}`);
+                } finally {
+                    setIsLoadingAlerts(false);
+                }
+            };
+
+            const handleOpenLineAlerts = () => {
+                setShowLineAlerts(true);
+                setLineAlertsTab('pending');
+                fetchLineAlerts();
             };
 
             // ── 一鍵兌換確認 ──────────────────────────────────────────────────
@@ -2156,9 +2200,16 @@
                                         {appTitle}
                                     </h1>
                                 </div>
-                                <button onClick={() => setShowSettings(true)} className="text-stone-400 hover:text-stone-600 transition-colors p-2">
-                                    <LucideSettings size={20}/>
-                                </button>
+                                <div className="flex items-center gap-1">
+                                    <button onClick={handleOpenLineAlerts} title="查看 LINE 提醒" aria-label="查看 LINE 提醒"
+                                        className="text-stone-400 hover:text-sky-600 transition-colors p-2 rounded-full hover:bg-stone-200/50">
+                                        <LucideClock size={20}/>
+                                    </button>
+                                    <button onClick={() => setShowSettings(true)} title="設定" aria-label="設定"
+                                        className="text-stone-400 hover:text-stone-600 transition-colors p-2 rounded-full hover:bg-stone-200/50">
+                                        <LucideSettings size={20}/>
+                                    </button>
+                                </div>
                             </div>
                             <div className="mb-3 relative">
                                 <input type="text" placeholder="搜尋名稱、店家、備註..."
@@ -2533,6 +2584,117 @@
                         </div>
                     )}
 
+                    {/* ══ Modal：LINE 提醒查詢（V3.8.2 唯讀）══════════════════ */}
+                    {showLineAlerts && (
+                        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-stone-900/60 backdrop-blur-sm p-6" onClick={() => setShowLineAlerts(false)}>
+                            <div className="bg-white w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[80vh] animate-in zoom-in-95 duration-200" onClick={e => e.stopPropagation()}>
+                                <div className="px-6 py-4 border-b border-stone-100 flex justify-between items-center bg-stone-50/50">
+                                    <h3 className="text-lg font-bold text-stone-800 flex items-center gap-2">
+                                        <LucideClock size={20} className="text-sky-500"/>
+                                        LINE 提醒紀錄
+                                    </h3>
+                                    <button onClick={() => setShowLineAlerts(false)} className="text-stone-400 hover:text-stone-600 p-1"><LucideX size={20}/></button>
+                                </div>
+
+                                {/* 待提醒 / 已發送 分頁 */}
+                                <div className="px-5 pt-4">
+                                    <div className="flex p-1 bg-stone-100 rounded-xl">
+                                        <button type="button" onClick={() => setLineAlertsTab('pending')}
+                                            className={`flex-1 py-2 rounded-lg text-xs font-medium transition-all ${lineAlertsTab === 'pending' ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400 hover:text-stone-600'}`}>
+                                            待提醒（{lineAlertsData.pending.length}）
+                                        </button>
+                                        <button type="button" onClick={() => setLineAlertsTab('sent')}
+                                            className={`flex-1 py-2 rounded-lg text-xs font-medium transition-all ${lineAlertsTab === 'sent' ? 'bg-white text-stone-800 shadow-sm' : 'text-stone-400 hover:text-stone-600'}`}>
+                                            已發送（{lineAlertsData.sent.length}）
+                                        </button>
+                                    </div>
+                                </div>
+
+                                {/* 內容區 */}
+                                <div className="p-5 space-y-3 overflow-y-auto flex-grow">
+                                    {alertsError && (
+                                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-800 flex items-start gap-2 leading-relaxed">
+                                            <LucideAlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-amber-500"/>
+                                            <span>{alertsError}</span>
+                                        </div>
+                                    )}
+
+                                    {isLoadingAlerts ? (
+                                        <div className="py-12 flex flex-col items-center justify-center text-stone-400 gap-2">
+                                            <LucideLoader2 size={24} className="animate-spin"/>
+                                            <span className="text-xs">正在從雲端讀取提醒...</span>
+                                        </div>
+                                    ) : (() => {
+                                        const list = lineAlertsTab === 'pending' ? lineAlertsData.pending : lineAlertsData.sent;
+                                        const today = todayStr();
+                                        if (list.length === 0) {
+                                            return (
+                                                <div className="py-12 flex flex-col items-center justify-center text-stone-300 gap-2">
+                                                    <LucideClock size={36} className="opacity-30"/>
+                                                    <p className="text-xs font-medium">
+                                                        {lineAlertsTab === 'pending' ? '目前沒有待發送的 LINE 提醒' : '目前沒有已發送的歷史紀錄'}
+                                                    </p>
+                                                </div>
+                                            );
+                                        }
+                                        return list.map((item, idx) => {
+                                            const isToday = item.date === today;
+                                            const showNote = item.notes && item.notes !== '來自 LINE 快速新增';
+                                            return (
+                                                <div key={`${item.id || 'alert'}-${idx}`}
+                                                    className={`p-3.5 rounded-xl border transition-all ${lineAlertsTab === 'pending'
+                                                        ? (isToday ? 'bg-pink-50/60 border-pink-200' : 'bg-sky-50/40 border-sky-100')
+                                                        : 'bg-stone-50 border-stone-200/70 opacity-85'}`}>
+                                                    <div className="flex items-start justify-between gap-2">
+                                                        <p className="text-sm font-bold text-stone-800 leading-snug break-words flex-grow">
+                                                            {item.itemName || '（未填寫內容）'}
+                                                        </p>
+                                                        {lineAlertsTab === 'pending' && isToday && (
+                                                            <span className="flex-shrink-0 text-[10px] font-bold bg-pink-100 text-pink-600 px-2 py-0.5 rounded-full">今天</span>
+                                                        )}
+                                                        {lineAlertsTab === 'sent' && (
+                                                            <span className="flex-shrink-0 text-[10px] font-bold bg-emerald-50 text-emerald-600 px-2 py-0.5 rounded-full">已發送</span>
+                                                        )}
+                                                    </div>
+                                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-2 text-[11px] text-stone-500">
+                                                        <span className="flex items-center gap-1">
+                                                            <LucideCalendar size={11}/>
+                                                            {item.date || '未指定日期'}
+                                                        </span>
+                                                        <span className="flex items-center gap-1 font-mono">
+                                                            <LucideClock size={11}/>
+                                                            {item.time || '未指定時間'}
+                                                        </span>
+                                                        <span className="flex items-center gap-1">
+                                                            <LucideSmartphone size={11}/>
+                                                            {item.owner || '自己'}
+                                                        </span>
+                                                    </div>
+                                                    {lineAlertsTab === 'sent' && item.deletedAt && (
+                                                        <p className="text-[10px] text-stone-400 mt-1.5">發送紀錄：{item.deletedAt}</p>
+                                                    )}
+                                                    {showNote && (
+                                                        <p className="text-[11px] text-stone-500 mt-1.5 bg-white/70 rounded px-2 py-1">{item.notes}</p>
+                                                    )}
+                                                </div>
+                                            );
+                                        });
+                                    })()}
+                                </div>
+
+                                {/* 底部重新整理 */}
+                                <div className="px-5 py-3.5 border-t border-stone-100 bg-stone-50/50 flex items-center justify-between gap-3">
+                                    <span className="text-[10px] text-stone-400">唯讀檢視（已發送顯示最近 30 筆）</span>
+                                    <button type="button" onClick={fetchLineAlerts} disabled={isLoadingAlerts}
+                                        className="px-3.5 py-2 rounded-lg bg-stone-800 text-white text-xs font-medium hover:bg-stone-700 disabled:opacity-50 flex items-center gap-1.5 flex-shrink-0">
+                                        <LucideLoader2 size={12} className={isLoadingAlerts ? 'animate-spin' : 'hidden'}/>
+                                        <span>重新整理</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    )}
+
                     {/* ══ Modal：設定 ═══════════════════════════════════════════ */}
                     {showSettings && (
                         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-stone-900/60 backdrop-blur-sm p-6" onClick={() => setShowSettings(false)}>
@@ -2794,7 +2956,7 @@
 
                                     <div className="w-full h-px bg-stone-100"/>
                                     <div className="text-center">
-                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.8.1 · Gemini AI + Drive Sync</p>
+                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.8.2 · Gemini AI + Drive Sync</p>
                                     </div>
                                 </div>
                                 <input type="file" ref={importFileRef} onChange={handleImport} accept=".json" className="hidden"/>
