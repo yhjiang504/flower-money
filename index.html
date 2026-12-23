@@ -865,7 +865,9 @@
             { name: 'OK',     aliases: ['ok', 'ok超商', 'ok便利商店', 'okmart', 'ok mart', '來來超商'] },
         ];
 
-        const MULTI_STORE_KEYWORDS = ['四大超商', '超商通用', '多通路', '即享券', '多選一', '多品牌', '通用券', '任選超商', '通用'];
+        // V3.8.1：移除「即享券」（單一品牌券也很常寫即享券），避免誤分類進「通用／多通路」
+        const MULTI_STORE_KEYWORDS = ['四大超商', '超商通用', '多通路', '多選一', '多品牌', '通用券', '任選超商', '通用'];
+        const MULTI_COMBINED_KEYWORDS = ['四大超商', '超商通用', '任選超商', '多選一'];
         const FOUR_CVS_KEYWORDS = ['四大超商', '超商通用', '任選超商'];
         const FOUR_CVS_NAMES = ['7-11', '全家', '萊爾富', 'OK'];
 
@@ -909,10 +911,33 @@
             const normCombined = normalizeForMatch(combinedText);
 
             const directMatches = rules.filter(r => ruleMatchesText(storeText, r)).map(r => r.name);
-            const hasMultiInStore = MULTI_STORE_KEYWORDS.some(kw => normStore.includes(kw));
-            const hasMultiInCombined = ['四大超商', '超商通用', '任選超商', '即享券', '多選一', '通用券'].some(kw => normCombined.includes(kw));
             const hasFourCvs = FOUR_CVS_KEYWORDS.some(kw => normCombined.includes(kw));
 
+            // V3.8.1：若使用者在編輯視窗有手動指定分類，優先套用
+            const manualCategory = String(ticket?.storeCategory || '').trim();
+            if (manualCategory && manualCategory !== '__AUTO__') {
+                if (manualCategory === MULTI_STORE_FILTER) {
+                    const matchedSet = new Set(directMatches);
+                    if (hasFourCvs) {
+                        const ruleNames = new Set(rules.map(r => r.name));
+                        FOUR_CVS_NAMES.forEach(name => {
+                            if (ruleNames.has(name)) matchedSet.add(name);
+                        });
+                    }
+                    rules.forEach(r => {
+                        if (ruleMatchesText(combinedText, r)) matchedSet.add(r.name);
+                    });
+                    return { isMulti: true, isOther: false, isManual: true, tags: [MULTI_STORE_FILTER, ...matchedSet] };
+                }
+                if (manualCategory === OTHER_STORE_FILTER) {
+                    return { isMulti: false, isOther: true, isManual: true, tags: [OTHER_STORE_FILTER] };
+                }
+                return { isMulti: false, isOther: false, isManual: true, tags: [manualCategory] };
+            }
+
+            // 自動判定：店家欄位符合多通路關鍵字／含 ≥2 家品牌，或品項備註含明確多通路字詞
+            const hasMultiInStore = MULTI_STORE_KEYWORDS.some(kw => normStore.includes(kw));
+            const hasMultiInCombined = MULTI_COMBINED_KEYWORDS.some(kw => normCombined.includes(kw));
             const isMulti = directMatches.length >= 2 || hasMultiInStore || hasMultiInCombined || hasFourCvs;
 
             if (isMulti) {
@@ -1491,15 +1516,21 @@
             };
 
 
-            // ── 匯出備份 ──────────────────────────────────────────────────────
+            // ── 匯出備份（V3.8.1：一併包含票券與常用店家/別名規則）────────────────
             const exportData = () => {
                 if (!tickets.length) { alert('目前沒有資料可備份'); return; }
                 try {
-                    const blob = new Blob([JSON.stringify(tickets)], { type: 'application/json' });
+                    const payload = {
+                        backupVersion: 'V3.8.1',
+                        exportedAt: new Date().toISOString(),
+                        tickets,
+                        storeRules
+                    };
+                    const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
                     const url  = URL.createObjectURL(blob);
                     const a    = Object.assign(document.createElement('a'), {
                         href: url,
-                        download: `flower_backup_v30_${new Date().toISOString().slice(0,10).replace(/-/g,'')}.json`
+                        download: `flower_backup_v38_${new Date().toISOString().slice(0,10).replace(/-/g,'')}.json`
                     });
                     document.body.appendChild(a); a.click(); document.body.removeChild(a);
                     URL.revokeObjectURL(url);
@@ -1508,17 +1539,45 @@
                 } catch(e) { alert('匯出失敗'); }
             };
 
-            // ── 匯入還原 ──────────────────────────────────────────────────────
+            // ── 匯入還原（V3.8.1：相容舊版純陣列 JSON，並支援還原常用店家規則）──
             const handleImport = e => {
                 const file = e.target.files?.[0]; if (!file) return;
-                if (!window.confirm('匯入將覆蓋所有現有資料，確定執行嗎？')) return;
+                if (!window.confirm('匯入將覆蓋所有現有資料（含常用店家設定，若備份檔有包含），確定執行嗎？')) {
+                    if (e.target) e.target.value = '';
+                    return;
+                }
                 const reader = new FileReader();
                 reader.onload = async ev => {
                     try {
                         const parsed = JSON.parse(ev.target.result);
-                        if (!Array.isArray(parsed)) throw new Error();
-                        await set(STORAGE_KEY, parsed);
-                        setTickets(parsed); alert('還原成功！');
+                        let importedTickets = null;
+                        let importedRules = null;
+
+                        if (Array.isArray(parsed)) {
+                            // 舊版備份格式：純 tickets 陣列
+                            importedTickets = parsed;
+                        } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.tickets)) {
+                            // 新版備份格式：{ tickets, storeRules }
+                            importedTickets = parsed.tickets;
+                            if (Array.isArray(parsed.storeRules) && parsed.storeRules.length > 0) {
+                                importedRules = parsed.storeRules.filter(r => r && typeof r.name === 'string' && r.name.trim());
+                            }
+                        } else {
+                            throw new Error('INVALID_FORMAT');
+                        }
+
+                        await set(STORAGE_KEY, importedTickets);
+                        ticketsRef.current = importedTickets;
+                        setTickets(importedTickets);
+
+                        if (importedRules && importedRules.length > 0) {
+                            setStoreRules(importedRules);
+                            localStorage.setItem(STORE_RULES_KEY, JSON.stringify(importedRules));
+                            setSelectedStore(null);
+                            alert(`還原成功！已匯入 ${importedTickets.length} 張票券與 ${importedRules.length} 筆常用店家設定。`);
+                        } else {
+                            alert(`還原成功！已匯入 ${importedTickets.length} 張票券。`);
+                        }
                     } catch { alert('匯入失敗：檔案格式錯誤或損毀'); }
                 };
                 reader.readAsText(file);
@@ -2331,6 +2390,40 @@
                                             onChange={e => updateField(detailsTicket.id, 'storeName', e.target.value)}/>
                                     </div>
 
+                                    {/* 篩選分類（V3.8.1 手動指定） */}
+                                    <div>
+                                        <div className="flex items-center justify-between mb-1.5">
+                                            <label className="text-[10px] tracking-widest text-stone-400 uppercase font-bold">篩選分類（選填）</label>
+                                            <span className="text-[10px] text-stone-400">
+                                                目前歸類：
+                                                {(() => {
+                                                    const info = classifyTicketStores(detailsTicket, storeRules);
+                                                    const labels = info.tags.map(tag => tag === MULTI_STORE_FILTER ? '通用／多通路' : tag === OTHER_STORE_FILTER ? '其他' : tag);
+                                                    return labels.join('、');
+                                                })()}
+                                            </span>
+                                        </div>
+                                        <select
+                                            value={detailsTicket.storeCategory || ''}
+                                            onChange={e => updateField(detailsTicket.id, 'storeCategory', e.target.value)}
+                                            className="w-full text-sm bg-stone-50 border border-stone-200 rounded-lg px-3 py-2 outline-none focus:border-stone-800 text-stone-700 font-medium"
+                                        >
+                                            <option value="">自動判斷（依店家與規則）</option>
+                                            {storeRules.map(r => (
+                                                <option key={r.name} value={r.name}>{r.name}</option>
+                                            ))}
+                                            {detailsTicket.storeCategory &&
+                                                detailsTicket.storeCategory !== MULTI_STORE_FILTER &&
+                                                detailsTicket.storeCategory !== OTHER_STORE_FILTER &&
+                                                !storeRules.some(r => r.name === detailsTicket.storeCategory) && (
+                                                    <option value={detailsTicket.storeCategory}>{detailsTicket.storeCategory}（目前手動分類）</option>
+                                            )}
+                                            <option value={MULTI_STORE_FILTER}>通用／多通路</option>
+                                            <option value={OTHER_STORE_FILTER}>其他</option>
+                                        </select>
+                                        <p className="text-[10px] text-stone-400 mt-1">若自動歸類不符合期待，可在這裡手動指定分類（儲存在本機與備份檔）。</p>
+                                    </div>
+
                                     {/* 品項 */}
                                     <div>
                                         <label className="flex items-center gap-1.5 text-[10px] tracking-widest text-stone-400 uppercase font-bold mb-2"><LucideTicket size={12}/>兌換品項</label>
@@ -2701,7 +2794,7 @@
 
                                     <div className="w-full h-px bg-stone-100"/>
                                     <div className="text-center">
-                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.8.0 · Gemini AI + Drive Sync</p>
+                                        <p className="text-[10px] text-stone-300 font-mono tracking-widest">V3.8.1 · Gemini AI + Drive Sync</p>
                                     </div>
                                 </div>
                                 <input type="file" ref={importFileRef} onChange={handleImport} accept=".json" className="hidden"/>
